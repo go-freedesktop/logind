@@ -3,6 +3,7 @@ package logind
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -61,12 +62,12 @@ func TestDecode(t *testing.T) {
 		if tc.s.Name == managerIf+".PrepareForSleep" || tc.s.Name == managerIf+".PrepareForShutdown" {
 			tc.s.Path = loginPath
 		}
-		got, ok := decode(&tc.s, from)
+		got, ok := safeDecode(t, &tc.s, from)
 		if got != tc.want || ok != (tc.want != 0) {
 			t.Errorf("%s %v: %v,%v want %v", tc.s.Name, tc.s.Body, got, ok, tc.want)
 		}
 	}
-	if _, ok := decode(nil, from); ok {
+	if _, ok := safeDecode(t, nil, from); ok {
 		t.Error("nil signal decoded")
 	}
 }
@@ -88,7 +89,7 @@ func TestDecodeIgnoresSenderAndSession(t *testing.T) {
 		{Sender: ":1.999", Path: loginPath, Name: managerIf + ".PrepareForShutdown", Body: []any{true}},
 		{Sender: logindOwner, Path: "/x", Name: managerIf + ".PrepareForShutdown", Body: []any{true}},
 	} {
-		if ev, ok := decode(&tc, from); ok {
+		if ev, ok := safeDecode(t, &tc, from); ok {
 			t.Errorf("%s from %s about %s: %v", tc.Name, tc.Sender, tc.Path, ev)
 		}
 	}
@@ -140,8 +141,11 @@ func (o fakeObject) Call(method string, _ dbus.Flags, args ...any) *dbus.Call {
 
 func (o fakeObject) GetProperty(name string) (dbus.Variant, error) {
 	o.conn.propAsked = o.path
-	if name != sessionIf+".LockedHint" || o.conn.hintErr != nil {
-		return dbus.Variant{}, errors.New("no property")
+	if o.conn.hintErr != nil {
+		return dbus.Variant{}, o.conn.hintErr
+	}
+	if name != sessionIf+".LockedHint" {
+		return dbus.Variant{}, errors.New("no property " + name)
 	}
 	if o.conn.hintValue != nil {
 		return dbus.MakeVariant(o.conn.hintValue), nil
@@ -321,9 +325,11 @@ func TestWatchBusStuckReaderIsReleasedByCancel(t *testing.T) {
 
 func TestWatchBusErrors(t *testing.T) {
 	boom := errors.New("no bus")
-	if _, err := watchBus(context.Background(), func() (busConn, error) { return nil, boom }); !errors.Is(err, boom) {
-		t.Fatal(err)
-	}
+	noPanic(t, "watchBus", func() {
+		if _, err := watchBus(context.Background(), func() (busConn, error) { return nil, boom }); !errors.Is(err, boom) {
+			t.Error(err)
+		}
+	})
 	b := newFakeBus()
 	b.matchErr = boom
 	if _, err := watchBus(context.Background(), open(b)); !errors.Is(err, boom) || !b.removed || !b.closed {
@@ -356,7 +362,7 @@ func TestLocked(t *testing.T) {
 	}
 	b = newFakeBus()
 	b.hintErr = boom
-	if _, err := locked(open(b)); err == nil || !b.closed {
+	if _, err := locked(open(b)); !errors.Is(err, boom) || !b.closed {
 		t.Fatal(err)
 	}
 	b = newFakeBus()
@@ -369,9 +375,11 @@ func TestLocked(t *testing.T) {
 	if _, err := locked(open(b)); !errors.Is(err, boom) || !b.closed {
 		t.Fatal(err)
 	}
-	if _, err := locked(func() (busConn, error) { return nil, boom }); !errors.Is(err, boom) {
-		t.Fatal(err)
-	}
+	noPanic(t, "locked", func() {
+		if _, err := locked(func() (busConn, error) { return nil, boom }); !errors.Is(err, boom) {
+			t.Error(err)
+		}
+	})
 }
 
 func TestOwnSession(t *testing.T) {
@@ -450,4 +458,28 @@ func FuzzDecode(f *testing.F) {
 			}
 		}
 	})
+}
+
+// TestMain turns a hung suite into a failure within a minute.
+func TestMain(m *testing.M) {
+	time.AfterFunc(time.Minute, func() { panic("logind: the test suite hung") })
+	os.Exit(m.Run())
+}
+
+// noPanic reports a panic as an assertion failure, so that a guard removed from
+// the code is caught by what it protects, not by luck.
+func noPanic(t *testing.T, what string, f func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("%s panicked: %v", what, r)
+		}
+	}()
+	f()
+}
+
+func safeDecode(t *testing.T, s *dbus.Signal, from source) (ev Event, ok bool) {
+	t.Helper()
+	noPanic(t, "decode", func() { ev, ok = decode(s, from) })
+	return ev, ok
 }
